@@ -6,6 +6,7 @@ import {
     rupeesToPaise,
     splitBucket,
     splitByRate,
+    splitTaxEqualHeads,
     type GstSplitBucketInput,
 } from './gst-split';
 
@@ -179,6 +180,64 @@ describe('legacyR1Split', () => {
         expect(legacyR1Split(10_001)).toEqual({ cgstPaise: 5000, sgstPaise: 5001 });
         expect(legacyR1Split(-10_001)).toEqual({ cgstPaise: -5000, sgstPaise: -5001 });
         expect(legacyR1Split(10_000)).toEqual({ cgstPaise: 5000, sgstPaise: 5000 });
+    });
+});
+
+describe('splitTaxEqualHeads (a single GST figure, no taxable or rate)', () => {
+    test('odd tax: head rounds half up, GST rounding −₹0.01; even tax: exact', () => {
+        expect(splitTaxEqualHeads(10_001)).toEqual({ headPaise: 5001, roundOffPaise: -1 });
+        expect(splitTaxEqualHeads(10_000)).toEqual({ headPaise: 5000, roundOffPaise: 0 });
+        expect(splitTaxEqualHeads(1)).toEqual({ headPaise: 1, roundOffPaise: -1 });
+        expect(splitTaxEqualHeads(3)).toEqual({ headPaise: 2, roundOffPaise: -1 });
+        expect(splitTaxEqualHeads(2)).toEqual({ headPaise: 1, roundOffPaise: 0 });
+        expect(splitTaxEqualHeads(0)).toEqual({ headPaise: 0, roundOffPaise: 0 });
+    });
+
+    test('is sign-symmetric: a negative odd tax leaves +₹0.01', () => {
+        expect(splitTaxEqualHeads(-10_001)).toEqual({ headPaise: -5001, roundOffPaise: 1 });
+        expect(splitTaxEqualHeads(-10_000)).toEqual({ headPaise: -5000, roundOffPaise: 0 });
+        expect(splitTaxEqualHeads(-1)).toEqual({ headPaise: -1, roundOffPaise: 1 });
+        expect(splitTaxEqualHeads(-3)).toEqual({ headPaise: -2, roundOffPaise: 1 });
+    });
+
+    test('zero never comes back as a negative zero', () => {
+        expect(Object.is(splitTaxEqualHeads(0).headPaise, 0)).toBe(true);
+        expect(Object.is(splitTaxEqualHeads(0).roundOffPaise, 0)).toBe(true);
+    });
+
+    test('halves the tax itself, unlike splitBucket on the same line', () => {
+        // ₹180.10 @ 5%: tax ₹9.01. splitBucket takes the head from taxable × 2.5% (₹4.50, +₹0.01);
+        // splitTaxEqualHeads has only the ₹9.01 and halves it up (₹4.51, −₹0.01).
+        expect(splitBucket(bucketOf(5, [18_010])).lines).toEqual([{ headPaise: 450, roundOffPaise: 1 }]);
+        expect(splitTaxEqualHeads(901)).toEqual({ headPaise: 451, roundOffPaise: -1 });
+    });
+
+    test('closes every tax from −10,000 to 10,000 paise', () => {
+        for (let tax = -10_000; tax <= 10_000; tax += 1) {
+            const { headPaise, roundOffPaise } = splitTaxEqualHeads(tax);
+            expect(2 * headPaise + roundOffPaise).toBe(tax);
+            expect(roundOffPaise).toBe(tax % 2 === 0 ? 0 : tax > 0 ? -1 : 1);
+            expect(splitTaxEqualHeads(-tax).headPaise).toBe(tax === 0 ? 0 : -headPaise);
+        }
+    });
+
+    test('rejects fractional, non-finite and unsafe paise', () => {
+        expect(() => splitTaxEqualHeads(100.5)).toThrow(GstSplitInvariantError);
+        expect(() => splitTaxEqualHeads(Number.NaN)).toThrow(GstSplitInvariantError);
+        expect(() => splitTaxEqualHeads(Number.POSITIVE_INFINITY)).toThrow(GstSplitInvariantError);
+        expect(() => splitTaxEqualHeads(Number.MAX_SAFE_INTEGER + 1)).toThrow(GstSplitInvariantError);
+    });
+
+    test('safe-integer guard: 2 × |T| + 2 must stay a safe integer', () => {
+        // 2 × 4503599627370494 + 2 = 2^53 − 1 (the largest safe integer): still splits.
+        expect(splitTaxEqualHeads(4_503_599_627_370_494)).toEqual({
+            headPaise: 2_251_799_813_685_247,
+            roundOffPaise: 0,
+        });
+        // One paisa more and the doubled amount is 2^53: refuse instead of rounding wrongly.
+        expect(() => splitTaxEqualHeads(4_503_599_627_370_495)).toThrow('amount too large to split safely');
+        expect(() => splitTaxEqualHeads(-4_503_599_627_370_495)).toThrow('amount too large to split safely');
+        expect(() => splitTaxEqualHeads(Number.MAX_SAFE_INTEGER)).toThrow(GstSplitInvariantError);
     });
 });
 

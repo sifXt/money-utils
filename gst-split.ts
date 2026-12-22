@@ -229,6 +229,28 @@ export function legacyR1Split(chargedTaxPaise: number): { cgstPaise: number; sgs
     return { cgstPaise, sgstPaise: chargedTaxPaise - cgstPaise };
 }
 
+/**
+ * EQUAL_PER_HEAD for a single GST figure with no taxable value or rate behind it
+ * (for example a booking's finance summary): head = round(|T| / 2), half up,
+ * sign-symmetric; round-off = T − 2 × head. An odd number of paise therefore
+ * always leaves −1 paisa (−sign) of GST rounding.
+ *
+ * Not the same as `splitBucket` on one line: `splitBucket` takes the head from
+ * taxable × half-rate when the tax matches it; this halves the tax itself.
+ *
+ * @example
+ * splitTaxEqualHeads(10001);  // { headPaise: 5001, roundOffPaise: -1 }
+ * splitTaxEqualHeads(-10001); // { headPaise: -5001, roundOffPaise: 1 }
+ */
+export function splitTaxEqualHeads(chargedTaxPaise: number): GstSplitLineResult {
+    assertPaise(chargedTaxPaise, 'chargedTaxPaise');
+    const abs = Math.abs(chargedTaxPaise);
+    if (!Number.isSafeInteger(2 * abs + 2)) throw new GstSplitInvariantError('amount too large to split safely');
+    const half = Math.floor((abs + 1) / 2); // round(|T| / 2), half up
+    const headPaise = chargedTaxPaise < 0 ? -half : half;
+    return { headPaise, roundOffPaise: chargedTaxPaise - 2 * headPaise };
+}
+
 /** Throws GstSplitInvariantError unless the result is a valid split of the bucket. */
 export function assertSplitInvariant(
     bucket: GstSplitBucketInput,
