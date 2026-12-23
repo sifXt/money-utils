@@ -467,12 +467,17 @@ splitTaxCGSTSGST('100.03', 'INR'); // { cgst: '50.02', sgst: '50.01' }
 CGST always equals SGST; a tax with an odd number of paise leaves one paisa, which becomes a separate **GST rounding** amount (−₹0.01, ₹0.00 or +₹0.01 per line) instead of moving between CGST and SGST. The charged tax never changes. Integer paise in, integer paise out; invalid input throws `GstSplitInvariantError`.
 
 ```typescript
-import { splitBucket, splitByRate, legacyR1Split, rupeesToPaise, paiseToRupees } from '@sifxt/money-utils';
+import { splitBucket, splitByRate, legacyR1Split, splitTaxEqualHeads, rupeesToPaise, paiseToRupees } from '@sifxt/money-utils';
 
 // One rate bucket: ₹2,000.20 at 5%, tax ₹100.01
 splitBucket({ ratePercent: 5, lines: [{ taxablePaise: 200020, chargedTaxPaise: 10001 }] });
 // { headPaise: 5001, roundOffPaise: -1, lines: [{ headPaise: 5001, roundOffPaise: -1 }] }
 // → CGST ₹50.01, SGST ₹50.01, GST rounding −₹0.01
+
+// headRounding: 'DOWN' — each head is half the tax rounded down; the odd paisa is +₹0.01
+splitBucket({ ratePercent: 12, lines: [{ taxablePaise: 105025, chargedTaxPaise: 12603 }] }, { headRounding: 'DOWN' });
+// { headPaise: 6301, roundOffPaise: 1, lines: [{ headPaise: 6301, roundOffPaise: 1 }] }
+// → CGST ₹63.01, SGST ₹63.01, round-off +₹0.01 (splitByRate and splitTaxEqualHeads take the same option)
 
 // Three nights in one bucket: the bucket is split once, its paise shared in line order
 splitBucket({ ratePercent: 5, lines: Array(3).fill({ taxablePaise: 200020, chargedTaxPaise: 10001 }) });
@@ -488,11 +493,16 @@ splitByRate([
 // Re-show a document issued under the old rule (CGST = floor, SGST gets the odd paisa)
 legacyR1Split(10001); // { cgstPaise: 5000, sgstPaise: 5001 }
 
+// A single GST figure with no taxable value or rate behind it (e.g. a booking's finance summary):
+// head = round(|tax| / 2) half up, sign-symmetric (since 1.2.0)
+splitTaxEqualHeads(10001);  // { headPaise: 5001, roundOffPaise: -1 }
+splitTaxEqualHeads(-10001); // { headPaise: -5001, roundOffPaise: 1 }
+
 rupeesToPaise(2.675); // 268 (half away from zero, float-safe)
 paiseToRupees(5001);  // 50.01
 ```
 
-How the head is chosen: if the tax equals `round(taxable × rate)`, the head is `round(taxable × rate / 2)`; otherwise (an overridden or back-computed tax) it is `round(tax / 2)`. `PER_LINE` allocation splits every line on its own instead of once per bucket.
+How the head is chosen: if the tax equals `round(taxable × rate)`, the head is `round(taxable × rate / 2)`; otherwise (an overridden or back-computed tax) it is `round(tax / 2)`. `PER_LINE` allocation splits every line on its own instead of once per bucket. `splitTaxEqualHeads` has no taxable value or rate, so it always halves the tax itself: ₹9.01 (₹180.10 at 5%) gives `splitBucket` a head of ₹4.50 (+₹0.01) but `splitTaxEqualHeads` a head of ₹4.51 (−₹0.01).
 
 ### Invoice Line Items
 

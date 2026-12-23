@@ -23,6 +23,21 @@ export type GstSplitRule = 'LEGACY_R1' | 'EQUAL_PER_HEAD';
 /** BUCKET (default): split the rate bucket once, then share its paise across lines. PER_LINE: every line is its own bucket. */
 export type GstSplitAllocation = 'BUCKET' | 'PER_LINE';
 
+/**
+ * How each equal head is rounded to the paisa.
+ * - `HALF_UP` (default): the head is round(half the tax), so an odd paisa leaves
+ *   a round-off of −1 paisa (the 1.1.0 behaviour).
+ * - `DOWN`: the head is half the tax rounded down (toward zero), so an odd paisa
+ *   leaves a round-off of +1 paisa (−1 on a negative tax, such as a credit note).
+ */
+export type GstHeadRounding = 'HALF_UP' | 'DOWN';
+
+/** Options shared by the equal-head splitters. */
+export interface GstSplitOptions {
+    allocation?: GstSplitAllocation;
+    headRounding?: GstHeadRounding;
+}
+
 export interface GstSplitLineInput {
     taxablePaise: number;
     chargedTaxPaise: number;
@@ -96,19 +111,33 @@ function sign(value: number): 1 | -1 {
  * overridden, carved out of a folio or back-computed from an inclusive price) it is
  * round(|T| / 2).
  */
-function bucketHead(taxablePaise: number, chargedTaxPaise: number, rateBp: number): number {
+function bucketHead(
+    taxablePaise: number,
+    chargedTaxPaise: number,
+    rateBp: number,
+    headRounding: GstHeadRounding = 'HALF_UP',
+): number {
     if (chargedTaxPaise === 0) return 0;
     const absTax = Math.abs(chargedTaxPaise);
+    // DOWN: each head is half the bucket's tax, rounded down to the paisa.
+    if (headRounding === 'DOWN') {
+        const down = Math.floor(absTax / 2);
+        return down === 0 ? 0 : sign(chargedTaxPaise) * down;
+    }
     const absTaxable = Math.abs(taxablePaise);
     const computed = roundHalfUp(absTaxable * rateBp, 10_000);
     const head = absTax === computed ? roundHalfUp(absTaxable * rateBp, 20_000) : roundHalfUp(absTax, 2);
     return sign(chargedTaxPaise) * head;
 }
 
-function splitOneBucket(lines: readonly GstSplitLineInput[], rateBp: number): GstSplitBucketResult {
+function splitOneBucket(
+    lines: readonly GstSplitLineInput[],
+    rateBp: number,
+    headRounding: GstHeadRounding = 'HALF_UP',
+): GstSplitBucketResult {
     const totalTaxable = lines.reduce((sum, line) => sum + line.taxablePaise, 0);
     const totalTax = lines.reduce((sum, line) => sum + line.chargedTaxPaise, 0);
-    const head = bucketHead(totalTaxable, totalTax, rateBp);
+    const head = bucketHead(totalTaxable, totalTax, rateBp, headRounding);
 
     // Each line head is its tax halved toward zero, bumped one paisa away from zero
     // on enough odd lines (in line order) to make the line heads sum to the bucket head.
@@ -142,10 +171,11 @@ function splitOneBucket(lines: readonly GstSplitLineInput[], rateBp: number): Gs
  * round-offs. Throws GstSplitInvariantError (fails closed) on bad input or if any
  * invariant fails.
  */
-export function splitBucket(
-    bucket: GstSplitBucketInput,
-    options: { allocation?: GstSplitAllocation } = {},
-): GstSplitBucketResult {
+export function splitBucket(bucket: GstSplitBucketInput, options: GstSplitOptions = {}): GstSplitBucketResult {
+    const headRounding = options.headRounding ?? 'HALF_UP';
+    if (headRounding !== 'HALF_UP' && headRounding !== 'DOWN') {
+        throw new GstSplitInvariantError(`unknown headRounding ${String(headRounding)}`);
+    }
     const rateBp = rateToBasisPoints(bucket.ratePercent);
     bucket.lines.forEach((line, index) => {
         assertPaise(line.taxablePaise, `lines[${index}].taxablePaise`);
@@ -165,7 +195,7 @@ export function splitBucket(
     let result: GstSplitBucketResult;
     if ((options.allocation ?? 'BUCKET') === 'PER_LINE') {
         const lineResults = bucket.lines.map((line) => {
-            const single = splitOneBucket([line], rateBp).lines[0];
+            const single = splitOneBucket([line], rateBp, headRounding).lines[0];
             return single ?? { headPaise: 0, roundOffPaise: 0 };
         });
         result = {
@@ -174,7 +204,7 @@ export function splitBucket(
             lines: lineResults,
         };
     } else {
-        result = splitOneBucket(bucket.lines, rateBp);
+        result = splitOneBucket(bucket.lines, rateBp, headRounding);
     }
     assertSplitInvariant(bucket, result, options);
     return result;
@@ -189,10 +219,7 @@ export interface GstSplitRatedLine extends GstSplitLineInput {
  * A whole document: groups the lines by rate, splits each bucket with
  * `splitBucket`, and returns one result per line in input order.
  */
-export function splitByRate(
-    lines: readonly GstSplitRatedLine[],
-    options: { allocation?: GstSplitAllocation } = {},
-): GstSplitLineResult[] {
+export function splitByRate(lines: readonly GstSplitRatedLine[], options: GstSplitOptions = {}): GstSplitLineResult[] {
     const byRate = new Map<number, number[]>();
     lines.forEach((line, index) => {
         const bp = rateToBasisPoints(line.ratePercent);
@@ -229,11 +256,43 @@ export function legacyR1Split(chargedTaxPaise: number): { cgstPaise: number; sgs
     return { cgstPaise, sgstPaise: chargedTaxPaise - cgstPaise };
 }
 
+/**
+ * EQUAL_PER_HEAD for a single GST figure with no taxable value or rate behind it
+ * (for example a booking's finance summary): head = round(|T| / 2), half up,
+ * sign-symmetric; round-off = T − 2 × head. An odd number of paise therefore
+ * always leaves −1 paisa (−sign) of GST rounding. With `headRounding: 'DOWN'`
+ * the head is |T| / 2 rounded down and an odd paisa leaves +1 paisa (+sign).
+ *
+ * Not the same as `splitBucket` on one line: `splitBucket` takes the head from
+ * taxable × half-rate when the tax matches it; this halves the tax itself.
+ *
+ * @example
+ * splitTaxEqualHeads(10001);  // { headPaise: 5001, roundOffPaise: -1 }
+ * splitTaxEqualHeads(-10001); // { headPaise: -5001, roundOffPaise: 1 }
+ * splitTaxEqualHeads(10001, { headRounding: 'DOWN' });  // { headPaise: 5000, roundOffPaise: 1 }
+ */
+export function splitTaxEqualHeads(
+    chargedTaxPaise: number,
+    options: { headRounding?: GstHeadRounding } = {},
+): GstSplitLineResult {
+    assertPaise(chargedTaxPaise, 'chargedTaxPaise');
+    const headRounding = options.headRounding ?? 'HALF_UP';
+    if (headRounding !== 'HALF_UP' && headRounding !== 'DOWN') {
+        throw new GstSplitInvariantError(`unknown headRounding ${String(headRounding)}`);
+    }
+    const abs = Math.abs(chargedTaxPaise);
+    if (!Number.isSafeInteger(2 * abs + 2)) throw new GstSplitInvariantError('amount too large to split safely');
+    // round(|T| / 2) half up, or |T| / 2 rounded down
+    const half = headRounding === 'DOWN' ? Math.floor(abs / 2) : Math.floor((abs + 1) / 2);
+    const headPaise = chargedTaxPaise < 0 && half !== 0 ? -half : half;
+    return { headPaise, roundOffPaise: chargedTaxPaise - 2 * headPaise };
+}
+
 /** Throws GstSplitInvariantError unless the result is a valid split of the bucket. */
 export function assertSplitInvariant(
     bucket: GstSplitBucketInput,
     result: GstSplitBucketResult,
-    options: { allocation?: GstSplitAllocation } = {},
+    options: GstSplitOptions = {},
 ): void {
     if (result.lines.length !== bucket.lines.length) {
         throw new GstSplitInvariantError(`expected ${bucket.lines.length} line results, got ${result.lines.length}`);
