@@ -474,6 +474,11 @@ splitBucket({ ratePercent: 5, lines: [{ taxablePaise: 200020, chargedTaxPaise: 1
 // { headPaise: 5001, roundOffPaise: -1, lines: [{ headPaise: 5001, roundOffPaise: -1 }] }
 // → CGST ₹50.01, SGST ₹50.01, GST rounding −₹0.01
 
+// headRounding: 'DOWN' — each head is half the tax rounded down; the odd paisa is +₹0.01
+splitBucket({ ratePercent: 12, lines: [{ taxablePaise: 105025, chargedTaxPaise: 12603 }] }, { headRounding: 'DOWN' });
+// { headPaise: 6301, roundOffPaise: 1, lines: [{ headPaise: 6301, roundOffPaise: 1 }] }
+// → CGST ₹63.01, SGST ₹63.01, round-off +₹0.01 (splitByRate and splitTaxEqualHeads take the same option)
+
 // Three nights in one bucket: the bucket is split once, its paise shared in line order
 splitBucket({ ratePercent: 5, lines: Array(3).fill({ taxablePaise: 200020, chargedTaxPaise: 10001 }) });
 // heads 50.01 / 50.01 / 50.00 (CGST ₹150.02 = SGST), one −₹0.01 overall

@@ -287,3 +287,84 @@ describe('splitBucket: property test', () => {
         }
     });
 });
+
+describe("headRounding: 'DOWN' (each head is half the GST rounded down; the odd paisa is a +₹0.01 round-off)", () => {
+    const DOWN = { headRounding: 'DOWN' } as const;
+
+    test('the worked example: ₹1,050.25 @ 12% (GST ₹126.03) → 63.01 + 63.01 + 0.01', () => {
+        expect(splitBucket(bucketOf(12, [105_025]), DOWN)).toEqual({
+            headPaise: 6301,
+            roundOffPaise: 1,
+            lines: [{ headPaise: 6301, roundOffPaise: 1 }],
+        });
+        expect(splitTaxEqualHeads(12_603, DOWN)).toEqual({ headPaise: 6301, roundOffPaise: 1 });
+    });
+
+    test('₹2,000.20 @ 5% → 50.00 + 50.00 + 0.01; even tax has no round-off', () => {
+        expect(splitBucket(bucketOf(5, [200_020]), DOWN).lines).toEqual([{ headPaise: 5000, roundOffPaise: 1 }]);
+        expect(splitBucket(bucketOf(5, [200_000]), DOWN).lines).toEqual([{ headPaise: 5000, roundOffPaise: 0 }]);
+    });
+
+    test('one round-off per rate bucket: 3 nights of ₹2,000.20 @ 5% → 150.01 + 150.01 + 0.01', () => {
+        const r = splitBucket(bucketOf(5, [200_020, 200_020, 200_020]), DOWN);
+        expect(r.headPaise).toBe(15_001);
+        expect(r.roundOffPaise).toBe(1);
+        expect(r.lines.reduce((s, l) => s + l.headPaise, 0)).toBe(15_001);
+    });
+
+    test('two odd lines at one rate whose tax is even leave no round-off', () => {
+        // 100.01 + 4.77 = 104.78 → 52.39 + 52.39
+        const r = splitBucket(bucketOf(5, [200_020, 9_540]), DOWN);
+        expect(r.headPaise).toBe(5239);
+        expect(r.roundOffPaise).toBe(0);
+    });
+
+    test('a negative tax (credit note) is sign-symmetric: −₹126.03 → −63.01, −63.01, −0.01', () => {
+        expect(splitTaxEqualHeads(-12_603, DOWN)).toEqual({ headPaise: -6301, roundOffPaise: -1 });
+        expect(splitBucket({ ratePercent: 12, lines: [{ taxablePaise: -105_025, chargedTaxPaise: -12_603 }] }, DOWN))
+            .toEqual({ headPaise: -6301, roundOffPaise: -1, lines: [{ headPaise: -6301, roundOffPaise: -1 }] });
+    });
+
+    test('zero and one paisa never give a negative zero', () => {
+        for (const t of [0, 1, -1]) {
+            const r = splitTaxEqualHeads(t, DOWN);
+            expect(Object.is(r.headPaise, -0)).toBe(false);
+        }
+        expect(Object.is(splitBucket({ ratePercent: 5, lines: [{ taxablePaise: -20, chargedTaxPaise: -1 }] }, DOWN).headPaise, -0)).toBe(false);
+    });
+
+    test('the default stays HALF_UP (1.1.0 behaviour unchanged)', () => {
+        expect(splitTaxEqualHeads(12_603)).toEqual({ headPaise: 6302, roundOffPaise: -1 });
+        expect(splitBucket(bucketOf(12, [105_025])).headPaise).toBe(6302);
+    });
+
+    test('rejects an unknown headRounding', () => {
+        expect(() => splitTaxEqualHeads(1, { headRounding: 'UP' as never })).toThrow(GstSplitInvariantError);
+        expect(() => splitBucket(bucketOf(5, [100]), { headRounding: 'UP' as never })).toThrow(GstSplitInvariantError);
+    });
+
+    test('property: heads equal, round-off in {0, sign(T)}, every bucket closes (random documents)', () => {
+        let seed = 7;
+        const rnd = (n: number) => {
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            return seed % n;
+        };
+        for (let i = 0; i < 3000; i++) {
+            const rate = [5, 12, 18, 28][rnd(4)]!;
+            const taxables = Array.from({ length: 1 + rnd(6) }, () => 1 + rnd(2_000_000));
+            const bucket = bucketOf(rate, taxables);
+            const r = splitBucket(bucket, DOWN);
+            const tax = bucket.lines.reduce((s, l) => s + l.chargedTaxPaise, 0);
+            expect(r.headPaise).toBe(Math.floor(tax / 2));
+            expect(r.roundOffPaise).toBe(tax % 2);
+            assertSplitInvariant(bucket, r, DOWN);
+            const byRate = splitByRate(bucket.lines.map((l) => ({ ...l, ratePercent: rate })), DOWN);
+            expect(byRate).toEqual(r.lines);
+        }
+        for (let t = -10_000; t <= 10_000; t++) {
+            const r = splitTaxEqualHeads(t, DOWN);
+            expect(2 * r.headPaise + r.roundOffPaise).toBe(t);
+            expect(r.roundOffPaise).toBe(t % 2 === 0 ? 0 : Math.sign(t));
+        }
+    });
+});
